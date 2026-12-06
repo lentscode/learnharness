@@ -80,6 +80,7 @@ Public SDK type, exported as `PluginBuiltinSubmissionAnswer`. Import with `impor
 ```ts
 export interface PluginBuiltinSubmissionAnswer {
     readonly dontKnow?: boolean;
+    readonly needMoreInfo?: boolean;
     readonly values?: readonly string[];
     readonly other?: string;
     readonly text?: string;
@@ -91,6 +92,7 @@ export interface PluginBuiltinSubmissionAnswer {
 **Member index** (including nested object members; inherited members are defined in the linked base types):
 
 - [dontKnow](#pluginbuiltinsubmissionanswer-dontknow)
+- [needMoreInfo](#pluginbuiltinsubmissionanswer-needmoreinfo)
 - [values](#pluginbuiltinsubmissionanswer-values)
 - [other](#pluginbuiltinsubmissionanswer-other)
 - [text](#pluginbuiltinsubmissionanswer-text)
@@ -101,6 +103,12 @@ export interface PluginBuiltinSubmissionAnswer {
 
 ```ts
 readonly dontKnow?: boolean;
+```
+
+### PluginBuiltinSubmissionAnswer needMoreInfo
+
+```ts
+readonly needMoreInfo?: boolean;
 ```
 
 ### PluginBuiltinSubmissionAnswer values

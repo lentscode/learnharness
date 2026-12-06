@@ -87,6 +87,7 @@ Public SDK type, exported as `PluginNativeQuestionViewDraft`. Import with `impor
 ```ts
 export interface PluginNativeQuestionViewDraft {
     readonly dontKnow: boolean;
+    readonly needMoreInfo?: boolean;
     readonly values: readonly string[];
     readonly otherSelected: boolean;
     readonly other: string;
@@ -100,6 +101,7 @@ export interface PluginNativeQuestionViewDraft {
 **Member index** (including nested object members; inherited members are defined in the linked base types):
 
 - [dontKnow](#pluginnativequestionviewdraft-dontknow)
+- [needMoreInfo](#pluginnativequestionviewdraft-needmoreinfo)
 - [values](#pluginnativequestionviewdraft-values)
 - [otherSelected](#pluginnativequestionviewdraft-otherselected)
 - [other](#pluginnativequestionviewdraft-other)
@@ -112,6 +114,12 @@ export interface PluginNativeQuestionViewDraft {
 
 ```ts
 readonly dontKnow: boolean;
+```
+
+### PluginNativeQuestionViewDraft needMoreInfo
+
+```ts
+readonly needMoreInfo?: boolean;
 ```
 
 ### PluginNativeQuestionViewDraft values
