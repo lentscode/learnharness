@@ -99,7 +99,7 @@ function toolResultBody(result: ToolResultMessage, ctx?: MarkdownContext): { hea
 				thinking: string;
 				note: string;
 				text: string;
-				answers: string[];
+				answers: Array<string | { label?: unknown }>;
 				other: string;
 				dismissed: boolean;
 		  }>
@@ -164,7 +164,10 @@ function toolResultBody(result: ToolResultMessage, ctx?: MarkdownContext): { hea
 		const body = [`**Q:** ${question}`];
 		const thought = typeof out?.thinking === "string" && out.thinking ? out.thinking : typeof out?.note === "string" && out.note ? out.note : undefined;
 		const chosen = [
-			...(Array.isArray(out?.answers) ? out!.answers! : []),
+			// Stored answers are option records ({ label, value, index }); older ones are strings.
+			...(Array.isArray(out?.answers)
+				? out.answers.map((a) => typeof a === "string" ? a : typeof a?.label === "string" ? a.label : "").filter(Boolean)
+				: []),
 			...(typeof out?.other === "string" && out.other.trim() ? [out.other.trim()] : []),
 		];
 		if (out?.needMoreInfo === true) body.push("The learner asked for more information about this question.");
