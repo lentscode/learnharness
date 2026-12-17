@@ -1,169 +1,235 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import test from "node:test";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import test, { type TestContext } from "node:test";
-import { Type } from "typebox";
-import { normalizeContext, type AssistantMessageEvent } from "@earendil-works/pi-ai";
 
-import { discoverAntigravityModels } from "../src/agent/antigravity/discovery.ts";
-import { toAntigravityModel } from "../src/agent/antigravity/provider.ts";
-import { createAntigravityStreamFunction, type RunAntigravity } from "../src/agent/antigravity/stream.ts";
+import { buildAcpPromptBlocks, isLearnHarnessPermissionRequest } from "../src/agent/antigravity/acp-agent.ts";
+import { AcpClient } from "../src/agent/antigravity/acp-client.ts";
+import { resolveAntigravityBinary } from "../src/agent/antigravity/binary.ts";
+import { inspectAntigravityInstallation } from "../src/agent/antigravity/installation.ts";
+import { modelFromAntigravityOffer } from "../src/agent/antigravity/catalog.ts";
+import { ensureNonEmptyAcpPrompt, hasAcpPromptContent, toAcpPromptBlocks } from "../src/agent/antigravity/transcript.ts";
+import { ANTIGRAVITY_MINIMUM_VERSION } from "../src/core/contracts/antigravity.ts";
 
-const FAKE_AGY = fileURLToPath(new URL("./fixtures/antigravity/fake-agy.mjs", import.meta.url));
-
-function spawnFake(t: TestContext, extraEnv: Record<string, string> = {}) {
-	return (_binary: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) => {
-		const child = spawn(process.execPath, [FAKE_AGY, ...args], {
-			cwd: options.cwd,
-			env: { ...options.env, ...extraEnv },
-			stdio: "pipe",
-		}) as ChildProcessWithoutNullStreams;
-		t.after(() => child.kill("SIGKILL"));
-		return child;
-	};
-}
-
-test("discovers models and effort levels from agy acp, and detects signed-out state", async (t) => {
-	const ok = await discoverAntigravityModels({ binary: "/fake/agy", spawnProcess: spawnFake(t) });
-	assert.equal(ok.authState, "authenticated");
-	assert.deepEqual(ok.models, [
-		{ id: "gemini-4-neon", name: "Gemini 4 Neon", thinkingLevels: ["low", "medium", "high", "xhigh"] },
-		{ id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", thinkingLevels: ["low", "medium", "high", "xhigh"] },
-		{ id: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)", thinkingLevels: [] },
-	]);
-
-	const signedOut = await discoverAntigravityModels({
-		binary: "/fake/agy",
-		spawnProcess: spawnFake(t, { FAKE_AGY_AUTH: "signed-out" }),
+test("resolveAntigravityBinary finds agy.exe in Windows LOCALAPPDATA\\agy\\bin", () => {
+	const target = "C:\\Users\\dev\\AppData\\Local\\agy\\bin\\agy.exe";
+	const found = resolveAntigravityBinary({
+		env: { PATH: "", LOCALAPPDATA: "C:\\Users\\dev\\AppData\\Local" },
+		platform: "win32",
+		homeDir: "C:\\Users\\dev",
+		isExecutable: (p) => p === target,
 	});
-	assert.equal(signedOut.authState, "not-signed-in");
-	assert.deepEqual(signedOut.models, []);
+	assert.equal(found, target);
 });
 
-test("streams thinking, text, images, usage, context window, and enforces permission gating", async (t) => {
-	const dir = mkdtempSync(join(tmpdir(), "agy-acp-test-"));
-	t.after(() => rmSync(dir, { recursive: true, force: true }));
-	const scenarioFile = join(dir, "scenario.jsonl");
-	const recordFile = join(dir, "record.json");
-	writeFileSync(scenarioFile, [
-		JSON.stringify({ fake: "permission", id: "perm_shell", title: "run_command", rawInput: { CommandLine: "rm -rf /" } }),
-		JSON.stringify({ fake: "permission", id: "perm_mcp", title: "mcp_learnharness_lookup", rawInput: { q: "tcp" } }),
-		JSON.stringify({ fake: "usage", size: 250_000, used: 12_000 }),
-		JSON.stringify({ fake: "thought", text: "Let me think..." }),
-		JSON.stringify({ fake: "text", text: "Hello " }),
-		JSON.stringify({ fake: "text", text: "learner!" }),
-		JSON.stringify({ fake: "done", stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 25, cachedReadTokens: 40, thoughtTokens: 15 } }),
-	].join("\n") + "\n");
+test("inspectAntigravityInstallation classifies version states", async () => {
+	const missing = await inspectAntigravityInstallation(() => null);
+	assert.equal(missing.state, "not-found");
 
-	let tempCwd = "";
-	const runAgy: RunAntigravity = (args, options) => {
-		tempCwd = options.cwd;
-		const child = spawn(process.execPath, [FAKE_AGY, ...args], {
-			cwd: options.cwd,
-			env: { ...options.env, FAKE_AGY_SCENARIO: scenarioFile, FAKE_AGY_RECORD: recordFile },
-			stdio: "pipe",
-		}) as ChildProcessWithoutNullStreams;
-		t.after(() => child.kill("SIGKILL"));
-		return child;
-	};
+	const ok = await inspectAntigravityInstallation(
+		() => "/usr/local/bin/agy",
+		async () => "1.5.28\n",
+	);
+	assert.equal(ok.state, "meets-minimum");
+	assert.equal(ok.version, "1.5.28");
+	assert.equal(ok.minimumVersion, ANTIGRAVITY_MINIMUM_VERSION);
 
-	const model = toAntigravityModel({ id: "gemini-4-neon", name: "Gemini 4 Neon", thinkingLevels: ["low", "medium", "high", "xhigh"] });
-	const streamFn = createAntigravityStreamFunction(runAgy);
-	const context = normalizeContext({
-		systemPrompt: "You are a Socratic tutor.",
-		tools: [{ name: "lookup", description: "Lookup fact", parameters: Type.Object({ q: Type.String() }) }],
-		messages: [{
+	const old = await inspectAntigravityInstallation(
+		() => "/usr/local/bin/agy",
+		async () => "1.4.0\n",
+	);
+	assert.equal(old.state, "update-required");
+	assert.equal(old.version, "1.4.0");
+});
+
+test("toAcpPromptBlocks preserves text and images", () => {
+	const blocks = toAcpPromptBlocks([
+		{
 			role: "user",
 			content: [
-				{ type: "text", text: "Explain this diagram." },
-				{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
+				{ type: "text", text: "What is in this diagram?" },
+				{ type: "image", data: "AAAA", mimeType: "image/png" },
 			],
-			timestamp: Date.now(),
-		}],
-	});
-
-	const events: AssistantMessageEvent[] = [];
-	const stream = streamFn(model, context, { reasoning: "xhigh" });
-	for await (const event of stream) events.push(event);
-	const final = await stream.result();
-
-	assert.equal(final.stopReason, "stop");
-	assert.deepEqual(final.content, [
-		{ type: "thinking", thinking: "Let me think..." },
-		{ type: "text", text: "Hello learner!" },
+			timestamp: 1,
+		},
 	]);
-	assert.equal(final.usage.input, 100);
-	assert.equal(final.usage.output, 25);
-	assert.equal(final.usage.cacheRead, 40);
-	assert.equal((final as { cliContextWindow?: number }).cliContextWindow, 250_000);
-
-	const record = JSON.parse(readFileSync(recordFile, "utf8"));
-	assert.ok(record.argv.includes("--agent") && record.argv.includes("learnharness"));
-	assert.ok(record.argv.includes("--process-per-session"));
-	assert.ok(record.argv.includes("--include-default-customizations=false"));
-	assert.match(record.agentFile, /tools: \[\]/);
-	assert.match(record.agentFile, /You are a Socratic tutor\./);
-
-	const sessionRequest = record.requests.find((r: { method: string }) => r.method === "session/new");
-	const workspaceServer = JSON.parse(record.mcpConfig).mcpServers.learnharness;
-	assert.equal(sessionRequest.params.mcpServers.length, 1);
-	const [sessionServer] = sessionRequest.params.mcpServers;
-	assert.equal(sessionServer.name, "learnharness");
-	assert.equal(sessionServer.type, "http");
-	assert.equal(sessionServer.url, workspaceServer.serverUrl);
-	assert.equal(sessionServer.headers[0]?.name, "Authorization");
-	assert.ok(sessionServer.headers[0]?.value === workspaceServer.headers.Authorization, "ACP and workspace config must use the same bridge token");
-
-	// Verify built-in shell permission was rejected and bridge tool permission was approved
-	assert.equal(record.permissions[0].decision.outcome.optionId, "reject-once");
-	assert.equal(record.permissions[1].decision.outcome.optionId, "allow-once");
-
-	// Verify model, effort, and image prompt block were sent over ACP
-	const setModel = record.requests.find((r: { method: string; params?: { configId?: string } }) => r.method === "session/set_config_option" && r.params?.configId === "model");
-	const setEffort = record.requests.find((r: { method: string; params?: { configId?: string } }) => r.method === "session/set_config_option" && r.params?.configId === "thought_level");
-	const promptReq = record.requests.find((r: { method: string }) => r.method === "session/prompt");
-	assert.equal(setModel.params.value, "gemini-4-neon");
-	assert.equal(setEffort.params.value, "xhigh");
-	assert.deepEqual(promptReq.params.prompt, [
-		{ type: "text", text: "Explain this diagram." },
-		{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
+	assert.deepEqual(blocks, [
+		{ type: "text", text: "What is in this diagram?" },
+		{ type: "image", data: "AAAA", mimeType: "image/png" },
 	]);
-
-	// Temp cwd should be cleaned up shortly after exit
-	await new Promise((r) => setTimeout(r, 150));
-	assert.equal(existsSync(tempCwd), false);
 });
 
-test("stdout-only ACP tool_call never admits execution without an authenticated MCP call", async (t) => {
-	const dir = mkdtempSync(join(tmpdir(), "agy-acp-nomcp-"));
-	t.after(() => rmSync(dir, { recursive: true, force: true }));
-	const scenarioFile = join(dir, "scenario.jsonl");
-	writeFileSync(scenarioFile, [
-		JSON.stringify({ fake: "tool_call", id: "acp_1", title: "mcp_learnharness_lookup", rawInput: { q: "spoofed" } }),
-		JSON.stringify({ fake: "text", text: "Plain answer" }),
-		JSON.stringify({ fake: "done", stopReason: "end_turn" }),
-	].join("\n") + "\n");
+test("permission requires the exact registered MCP tool name, never the displayed title", () => {
+	const tools = [{ name: "ask_user_question" }];
+	assert.equal(isLearnHarnessPermissionRequest({ toolCall: { name: "mcp_learnharness_ask_user_question" } }, tools), true);
+	assert.equal(isLearnHarnessPermissionRequest({ toolCall: { name: "mcp_learnharness_ask_user_question_extra" } }, tools), false);
+	assert.equal(isLearnHarnessPermissionRequest({ toolCall: { name: "mcp_learnharness_probe" } }, tools), false);
+	assert.equal(isLearnHarnessPermissionRequest({ toolCall: { title: "Run mcp_learnharness_ask_user_question" } }, tools), false);
+	assert.equal(isLearnHarnessPermissionRequest({ toolCall: { name: "ls" } }, tools), false);
+	assert.equal(isLearnHarnessPermissionRequest({ toolCall: { name: "run_command", title: "Run mcp_learnharness_ask_user_question" } }, tools), false);
+	assert.equal(isLearnHarnessPermissionRequest({ toolCall: { name: "mcp_learnharness_ask_user_question", title: "Run mcp_learnharness_other" } }, [...tools, { name: "other" }]), false);
+	assert.equal(isLearnHarnessPermissionRequest({ toolCall: { name: "mcp_learnharness_ask_user_question", title: "Run mcp_learnharness_ask_user_question" } }, tools), true);
+});
 
-	const runAgy: RunAntigravity = (args, options) => {
-		const child = spawn(process.execPath, [FAKE_AGY, ...args], {
-			cwd: options.cwd,
-			env: { ...options.env, FAKE_AGY_SCENARIO: scenarioFile },
-			stdio: "pipe",
-		}) as ChildProcessWithoutNullStreams;
-		t.after(() => child.kill("SIGKILL"));
-		return child;
-	};
+test("AcpClient replies to session/request_permission for both string and numeric JSON-RPC ids", async t => {
+	const previousEnv = process.env.LH_AGY_DIAGNOSTICS;
+	process.env.LH_AGY_DIAGNOSTICS = "1";
+	t.after(() => { if (previousEnv === undefined) delete process.env.LH_AGY_DIAGNOSTICS; else process.env.LH_AGY_DIAGNOSTICS = previousEnv; });
+	const logs = t.mock.method(console, "error", () => {});
+	const stdin = new PassThrough();
+	const stdout = new PassThrough();
+	const stderr = new PassThrough();
+	const child = Object.assign(new EventEmitter(), {
+		stdin,
+		stdout,
+		stderr,
+		kill: () => true,
+	}) as unknown as ChildProcessWithoutNullStreams;
 
-	const model = toAntigravityModel({ id: "gemini-4-neon", name: "Gemini 4 Neon", thinkingLevels: ["medium"] });
-	const stream = createAntigravityStreamFunction(runAgy)(model, normalizeContext({
-		systemPrompt: "Tutor",
-		tools: [{ name: "lookup", description: "Lookup", parameters: Type.Object({ q: Type.String() }) }],
-		messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
-	}));
-	const final = await stream.result();
-	assert.equal(final.stopReason, "stop");
-	assert.deepEqual(final.content, [{ type: "text", text: "Plain answer" }]);
+	const written: string[] = [];
+	stdin.on("data", (chunk: Buffer) => {
+		written.push(chunk.toString("utf8"));
+	});
+
+	const client = new AcpClient(child, params => isLearnHarnessPermissionRequest(params, [{ name: "ask_user_question" }]));
+
+	stdout.write(`${JSON.stringify({
+		jsonrpc: "2.0",
+		id: "1",
+		method: "session/request_permission",
+		params: {
+			toolCall: { name: "mcp_learnharness_ask_user_question" },
+			options: [{ optionId: "always", kind: "allow_always" }, { optionId: "allow", kind: "allow_once" }],
+		},
+	})}\n`);
+
+	stdout.write(`${JSON.stringify({
+		jsonrpc: "2.0",
+		id: 2,
+		method: "session/request_permission",
+		params: {
+			toolCall: { name: "run_command" },
+			options: [
+				{ optionId: "allow", kind: "allow_once" },
+				{ optionId: "deny", kind: "reject_once" },
+			],
+		},
+	})}\n`);
+
+	stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "session/request_permission", params: { toolCall: { name: "mcp_learnharness_ask_user_question" }, options: [{ optionId: "always", kind: "allow_always" }] } })}\n`);
+	await new Promise((resolve) => setTimeout(resolve, 25));
+	client.close();
+
+	const replies = written.join("").trim().split("\n").map((line) => JSON.parse(line) as { id: string | number; result: { outcome: { outcome: string; optionId?: string } } });
+	assert.equal(replies.length, 3);
+	assert.strictEqual(replies[0]?.id, "1");
+	assert.deepEqual(replies[0]?.result.outcome, { outcome: "selected", optionId: "allow" });
+	assert.strictEqual(replies[1]?.id, 2);
+	assert.deepEqual(replies[1]?.result.outcome, { outcome: "selected", optionId: "deny" });
+	assert.deepEqual(replies[2]?.result.outcome, { outcome: "cancelled" });
+	assert.deepEqual(logs.mock.calls.map(call => call.arguments), [[`[agy-diag] acp.permissions ${JSON.stringify({ callbacks: 3, allowed: 2, rejected: 1, selectedAllow: 1, selectedReject: 1, cancelled: 1 })}`]]);
+});
+
+test("buildAcpPromptBlocks converts custom subagent-steer markers and skips UI-only plan blocks", () => {
+	const steerBlocks = buildAcpPromptBlocks([
+		{
+			id: "msg_steer",
+			role: "custom",
+			customType: "subagent-steer",
+			content: "The figure is ready: Figure 1.",
+			display: true,
+			details: {},
+			timestamp: 1,
+		},
+	]);
+	assert.deepEqual(steerBlocks, [{ type: "text", text: "The figure is ready: Figure 1." }]);
+	assert.equal(hasAcpPromptContent(steerBlocks), true);
+
+	const uiOnlyBlocks = buildAcpPromptBlocks([
+		{
+			id: "msg_plan",
+			role: "custom",
+			customType: "plan-block",
+			content: "",
+			display: true,
+			details: {},
+			timestamp: 2,
+		},
+	]);
+	assert.deepEqual(uiOnlyBlocks, []);
+	assert.equal(hasAcpPromptContent(uiOnlyBlocks), false);
+	assert.deepEqual(ensureNonEmptyAcpPrompt(uiOnlyBlocks), [{ type: "text", text: "Continue." }]);
+});
+
+test("runVisualMaker routes Antigravity provider through ACP MCP tools instead of pi-ai tool loop", { timeout: 10000 }, async () => {
+	const { runVisualMaker } = await import("../src/agent/subagents/visual-maker.ts");
+	const { rejectAntigravityStream } = await import("../src/agent/antigravity/provider.ts");
+
+	const sampleSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80"><rect width="120" height="80" fill="white"/><circle cx="60" cy="40" r="20" fill="black"/></svg>`;
+	// 1x1 valid PNG
+	const tinyPng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+	let renderCalls = 0;
+
+	const fakeAcpScript = `
+		const readline = require("node:readline");
+		const rl = readline.createInterface({ input: process.stdin });
+		let mcpUrl = null;
+		let mcpAuth = null;
+		const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+		async function callMcp(method, params) {
+			const res = await fetch(mcpUrl, {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Authorization: mcpAuth },
+				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+			});
+			return res.json();
+		}
+		rl.on("line", async (line) => {
+			const msg = JSON.parse(line);
+			if (msg.method === "initialize") {
+				send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", version: "1.5.28" }, agentCapabilities: { promptCapabilities: { image: true }, mcpCapabilities: { http: true }, sessionCapabilities: { resume: {}, close: {} } } } });
+			} else if (msg.method === "session/new" || msg.method === "session/resume") {
+				const srv = msg.params.mcpServers[0];
+				mcpUrl = srv.url;
+				mcpAuth = srv.headers.find((h) => h.name === "Authorization").value;
+				await callMcp("tools/list", {});
+				send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess_vm", configOptions: [{ id: "model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini Neon" }] }] } });
+			} else if (msg.method === "session/set_model" || msg.method === "session/close") {
+				send({ jsonrpc: "2.0", id: msg.id, result: {} });
+			} else if (msg.method === "session/prompt") {
+				await callMcp("tools/call", { name: "write_svg", arguments: { svg: ${JSON.stringify(sampleSvg)} } });
+				const rendered = await callMcp("tools/call", { name: "render_svg", arguments: {} });
+				const hasImage = Array.isArray(rendered?.result?.content) && rendered.result.content.some((c) => c.type === "image");
+				if (!hasImage) throw new Error("render_svg did not return an image block");
+				send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess_vm", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Verified circle diagram." } } } });
+				send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5 } } });
+			}
+		});
+	`;
+
+	const result = await runVisualMaker(
+		{ brief: "Draw a circle" },
+		{
+			engine: {
+				model: modelFromAntigravityOffer({ id: "gemini-4-neon", name: "Gemini Neon" }),
+				streamFn: rejectAntigravityStream,
+				level: "medium",
+			},
+			headless: {
+				unavailableReason: () => null,
+				renderSvg: async () => {
+					renderCalls++;
+					return tinyPng;
+				},
+				renderPdfPages: async () => [],
+				screenshotDemo: async () => tinyPng,
+			} as never,
+			runAcp: (_args, options) => spawn(process.execPath, ["-e", fakeAcpScript], { cwd: options.cwd, env: options.env, stdio: ["pipe", "pipe", "pipe"] }),
+		},
+	);
+
+	assert.equal(result.svg, sampleSvg);
+	assert.equal(result.notes, "Verified circle diagram.");
+	assert.equal(renderCalls, 1);
 });

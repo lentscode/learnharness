@@ -31,12 +31,12 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { CacheRetention } from "@earendil-works/pi-ai";
 import { AUTH_PROVIDER_KEYS } from "./auth-keys.ts";
-import { ANTIGRAVITY_PROVIDER, type AntigravityDiscoveredModel } from "./contracts/antigravity.ts";
 import { CLAUDE_CODE_PROVIDER } from "./contracts/claude-code.ts";
+import { ANTIGRAVITY_PROVIDER } from "./contracts/antigravity.ts";
 import type { ModelRole } from "../../config.ts";
 import type { ChatSettings } from "./contracts/chat.ts";
 import { isSearchEngineId, type SearchEngineId } from "./search.ts";
-import { isDictationLanguage, type DictationLanguage } from "./dictation.ts";
+import { isDictationLanguage, isDictationEngineId, isGroqDictationModel, type DictationEngineId, type DictationLanguage, type GroqDictationModel } from "./dictation.ts";
 import { parseFileAccessSettings, type FileAccessSettings } from "./file-access.ts";
 import { COLOR_OVERRIDE_KEYS, isThemeId, type AppearanceColorOverrides } from "./themes.ts";
 import type { KeyAction } from "./keyboard.ts";
@@ -170,7 +170,7 @@ const PROVIDER_KEY_MISSING_TAIL = "key is set — add one in Settings → Provid
 /** The tail before the section was renamed; job records saved then still carry it. */
 const LEGACY_PROVIDER_KEY_MISSING_TAIL = "key is set — add one in Settings → Keys";
 const CLAUDE_CODE_UNAVAILABLE = "Claude Code is unavailable. Enable and set it up in Settings → Providers.";
-const ANTIGRAVITY_UNAVAILABLE = "Antigravity CLI is unavailable. Enable and set it up in Settings → Providers.";
+const ANTIGRAVITY_UNAVAILABLE = "Antigravity (ACP) is unavailable. Enable and set it up in Settings → Providers.";
 export function providerKeyMissing(provider: string, slots: ModelSlotName[]): ProviderKeyMissing {
 	const label = AUTH_PROVIDER_KEYS.find((p) => p.id === provider)?.label ?? provider;
 	return {
@@ -189,12 +189,7 @@ export function providerKeyMissing(provider: string, slots: ModelSlotName[]): Pr
  * scary-error) — the envelope's home module owns the string so the
  * writer and the matcher can never drift. */
 export function isProviderKeyRefusal(error: string | undefined): boolean {
-	return !!error && (
-		error.endsWith(PROVIDER_KEY_MISSING_TAIL)
-		|| error.endsWith(LEGACY_PROVIDER_KEY_MISSING_TAIL)
-		|| error === CLAUDE_CODE_UNAVAILABLE
-		|| error === ANTIGRAVITY_UNAVAILABLE
-	);
+	return !!error && (error.endsWith(PROVIDER_KEY_MISSING_TAIL) || error.endsWith(LEGACY_PROVIDER_KEY_MISSING_TAIL) || error === CLAUDE_CODE_UNAVAILABLE || error === ANTIGRAVITY_UNAVAILABLE);
 }
 /** The typed throw for in-process seams (extraction pipeline) — the
  * ProviderKeyMissing sibling of ModelsNotConfiguredError: callers catch
@@ -358,7 +353,22 @@ export interface GeneralSettings {
 
 /** One app-wide dictation preference, shared by every composer. */
 export interface DictationSettings {
+	/** Absent preserves existing Deepgram setups; selection is never inferred from other keys. */
+	engine?: DictationEngineId;
 	language?: DictationLanguage;
+	customBaseUrl?: string;
+	customModel?: string;
+	groqModel?: GroqDictationModel;
+}
+
+export function sanitizeDictationSettings(raw: Record<string, unknown>): DictationSettings {
+	const result: DictationSettings = {};
+	if (isDictationEngineId(raw.engine)) result.engine = raw.engine;
+	if (isDictationLanguage(raw.language)) result.language = raw.language;
+	if (typeof raw.customBaseUrl === "string" && raw.customBaseUrl.length <= 2048) result.customBaseUrl = normalizeBaseUrl(raw.customBaseUrl);
+	if (typeof raw.customModel === "string" && raw.customModel.length <= 256) result.customModel = raw.customModel.trim();
+	if (isGroqDictationModel(raw.groqModel)) result.groqModel = raw.groqModel;
+	return result;
 }
 
 /** Quizzing mechanics available to both Prober and Teacher:
@@ -566,8 +576,8 @@ export interface UserSettings {
 	dictation?: DictationSettings;
 	/** Explicit app-wide opt-in; absent/invalid is off, including older records. */
 	claudeCode?: { enabled?: boolean };
-	/** Explicit app-wide opt-in plus cached account models discovered via `agy acp`. */
-	antigravity?: { enabled?: boolean; models?: AntigravityDiscoveredModel[] };
+	/** Explicit app-wide opt-in for Antigravity ACP CLI; absent/invalid is off. */
+	antigravity?: { enabled?: boolean };
 	agent?: AgentSettings;
 	/** The strong/cheap/vision model slots (model slots wave, 2026-09-20). */
 	models?: ModelsSettings;
@@ -616,7 +626,7 @@ export const FACTORY_SETTINGS: FactorySettings = {
 	version: CURRENT_SETTINGS_VERSION,
 	agent: { workerRequestConcurrency: 8 },
 	general: { autoUpdate: true },
-	dictation: { language: "en" },
+	dictation: { engine: "deepgram", language: "en", customBaseUrl: "", customModel: "", groqModel: "whisper-large-v3-turbo" },
 	appearance: {
 		theme: "default",
 		background: null, // null = the active theme's background
@@ -938,23 +948,6 @@ function sanitizeGraph(raw: Record<string, unknown>): GraphSettings {
  *  reject-with-rationale (the graph chunk-budget precedent). */
 export const COMPACTION_THRESHOLD_FLOOR = 32_000;
 
-function sanitizeAntigravityModels(raw: unknown): AntigravityDiscoveredModel[] | undefined {
-	if (!Array.isArray(raw)) return undefined;
-	const byId = new Map<string, AntigravityDiscoveredModel>();
-	for (const entry of raw) {
-		if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-		const rec = entry as Record<string, unknown>;
-		if (typeof rec.id !== "string" || !rec.id.trim()) continue;
-		const id = rec.id.trim();
-		const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : id;
-		const levels = Array.isArray(rec.thinkingLevels)
-			? [...new Set(rec.thinkingLevels.filter((v): v is ThinkingLevel => typeof v === "string" && THINKING_LEVELS.includes(v as ThinkingLevel)))]
-			: [];
-		byId.set(id, { id, name, thinkingLevels: levels });
-	}
-	return [...byId.values()];
-}
-
 function sanitizeCompaction(raw: Record<string, unknown>): CompactionSettings {
 	const out: CompactionSettings = {};
 	const includeReasoning = boolOrDrop(raw.includeReasoning);
@@ -983,9 +976,8 @@ export function sanitizeUserSettings(raw: unknown): UserSettings | null {
 	}
 	if (r.dictation !== undefined) {
 		const raw = r.dictation;
-		out.dictation = raw !== null && typeof raw === "object" && !Array.isArray(raw) &&
-			isDictationLanguage((raw as Record<string, unknown>).language)
-			? { language: (raw as DictationSettings).language }
+		out.dictation = raw !== null && typeof raw === "object" && !Array.isArray(raw)
+			? sanitizeDictationSettings(raw as Record<string, unknown>)
 			: {};
 	}
 	if (r.claudeCode !== undefined) {
@@ -996,16 +988,9 @@ export function sanitizeUserSettings(raw: unknown): UserSettings | null {
 	}
 	if (r.antigravity !== undefined) {
 		const raw = r.antigravity;
-		if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
-			const rec = raw as Record<string, unknown>;
-			const cleaned: NonNullable<UserSettings["antigravity"]> = {};
-			if (typeof rec.enabled === "boolean") cleaned.enabled = rec.enabled;
-			const models = sanitizeAntigravityModels(rec.models);
-			if (models !== undefined) cleaned.models = models;
-			out.antigravity = cleaned;
-		} else {
-			out.antigravity = {};
-		}
+		out.antigravity = raw !== null && typeof raw === "object" && !Array.isArray(raw)
+			&& typeof (raw as Record<string, unknown>).enabled === "boolean"
+			? { enabled: (raw as { enabled: boolean }).enabled } : {};
 	}
 	if (r.agent !== null && typeof r.agent === "object" && !Array.isArray(r.agent)) {
 		out.agent = sanitizeAgent(r.agent as Record<string, unknown>);

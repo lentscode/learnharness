@@ -19,26 +19,33 @@ type SearchSpec = {
 function getWindowsSearchSpec(env: BinaryLookup["env"], homeDir: string): SearchSpec {
 	const paths = path.win32;
 	const localAppData = env.LOCALAPPDATA ?? paths.join(homeDir, "AppData", "Local");
+	const appData = env.APPDATA ?? paths.join(homeDir, "AppData", "Roaming");
 
 	return {
 		paths,
-		// Direct spawn deliberately uses no shell; a .cmd/.bat shim is not runnable directly.
+		// Direct spawn deliberately uses no shell.
 		names: ["agy.exe"],
 		knownDirs: [
 			paths.join(localAppData, "agy", "bin"),
 			paths.join(homeDir, ".local", "bin"),
+			env.npm_config_prefix ?? paths.join(appData, "npm"),
 		],
 	};
 }
 
 function getPosixSearchSpec(env: BinaryLookup["env"], homeDir: string): SearchSpec {
 	const paths = path.posix;
+	const npmBin = env.npm_config_prefix
+		? paths.join(env.npm_config_prefix, "bin")
+		: paths.join(homeDir, ".npm-global", "bin");
 
 	return {
 		paths,
 		names: ["agy"],
 		knownDirs: [
 			paths.join(homeDir, ".local", "bin"),
+			paths.join(homeDir, ".agy", "bin"),
+			npmBin,
 			"/opt/homebrew/bin",
 			"/usr/local/bin",
 			...(env.USER ? [paths.join("/etc/profiles/per-user", env.USER, "bin")] : []),

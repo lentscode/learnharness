@@ -23,6 +23,9 @@ import { chatGPTStream } from "./chatgpt-stream.ts";
 import type { ChatGPTDispatchLifecycle } from "./chatgpt-request-cycle.ts";
 import { createClaudeCodeProvider } from "./claude-code/provider.ts";
 import { streamClaudeCode } from "./claude-code/stream.ts";
+import { antigravityModel } from "./antigravity/catalog.ts";
+import { ANTIGRAVITY_PROVIDER } from "./antigravity/constants.ts";
+import { rejectAntigravityStream } from "./antigravity/provider.ts";
 import { nativeSubscriptionId, nativeSubscriptionModel } from "./subscription-bridge.ts";
 import { nativeSubscriptionStream } from "./subscription-stream.ts";
 
@@ -85,22 +88,18 @@ interface ProviderSource {
 	sync(models: MutableModels): void;
 	isCustom(id: string): boolean;
 }
-const providerSources = new Map<string, ProviderSource>();
+let providerSource: ProviderSource | undefined;
 
 /** Configuration IO is injected by the server; the agent never imports stores. */
-export function registerProviderSource(key: string, source: ProviderSource): void {
-	const previous = providerSources.get(key);
-	if (collection && previous) {
+export function configureProviderSource(source: ProviderSource): void {
+	// Server module re-evaluation can replace the source while this collection
+	// survives. Retire only the previous source's routes, not built-ins.
+	if (collection && providerSource) {
 		for (const provider of collection.getProviders()) {
-			if (previous.isCustom(provider.id)) collection.deleteProvider(provider.id);
+			if (providerSource.isCustom(provider.id)) collection.deleteProvider(provider.id);
 		}
 	}
-	providerSources.set(key, source);
-}
-
-/** Custom OpenAI-compatible provider source (backwards-compatible entry point). */
-export function configureProviderSource(source: ProviderSource): void {
-	registerProviderSource("custom", source);
+	providerSource = source;
 }
 
 /** The process-wide pi-ai Models collection — EVERY builtin provider's
@@ -124,7 +123,7 @@ export function piModels() {
 		}
 		collection.setProvider(createClaudeCodeProvider(streamClaudeCode));
 	}
-	for (const source of providerSources.values()) source.sync(collection);
+	providerSource?.sync(collection);
 	return collection;
 }
 
@@ -147,7 +146,7 @@ export interface ResolvedModelSpec {
 /** The first entry of the baked default order the model supports (owner,
  *  2026-09-22). A non-reasoning model reports exactly ["off"], so the
  *  order walk lands there naturally. */
-function defaultThinkingLevel(model: Model<Api>): ThinkingLevel {
+export function defaultThinkingLevel(model: Model<Api>): ThinkingLevel {
 	const supported = getSupportedThinkingLevels(model);
 	for (const level of DEFAULT_THINKING_ORDER) {
 		if (supported.includes(level)) return level;
@@ -222,8 +221,9 @@ function withGoogleSignatureGuard(
 export function piEngineForSpec(spec: ResolvedModelSpec, background: boolean | (() => boolean) = true, lifecycle?: ChatGPTDispatchLifecycle, cacheRetention?: () => CacheRetention | undefined): PiEngine {
 	const models: Models = piModels();
 	const nativeId = nativeSubscriptionId(spec.provider);
-	const registeredModel = spec.provider === "chatgpt" ? chatGPTModel(spec.id) : nativeId ? nativeSubscriptionModel(spec.provider, spec.id) : models.getModel(spec.provider, spec.id);
-	const custom = providerSources.get("custom")?.isCustom(spec.provider) ?? false;
+	const registeredModel = spec.provider === ANTIGRAVITY_PROVIDER ? antigravityModel(spec.id)
+		: spec.provider === "chatgpt" ? chatGPTModel(spec.id) : nativeId ? nativeSubscriptionModel(spec.provider, spec.id) : models.getModel(spec.provider, spec.id);
+	const custom = providerSource?.isCustom(spec.provider) ?? false;
 	// Custom endpoint owners authorize image attempts independently of sparse
 	// discovery metadata. Never promote the registered/catalog capabilities.
 	const permitImages = (value: Model<Api>): Model<Api> => ({ ...value, input: ["text", "image"] });
@@ -238,6 +238,9 @@ export function piEngineForSpec(spec: ResolvedModelSpec, background: boolean | (
 	const level = thinkingPreference
 		? clampThinkingLevel(model, thinkingPreference)
 		: defaultThinkingLevel(model);
+	// ACP is an independent managed agent, not a Pi API transport. Keep model
+	// metadata for the app's configuration and refuse accidental raw calls.
+	if (model.provider === ANTIGRAVITY_PROVIDER) return { model, level, streamFn: rejectAntigravityStream };
 	// A lesson's agent loop can stay alive through many tool calls. Remember
 	// only that this is a custom route, never its configuration for that run.
 	return {

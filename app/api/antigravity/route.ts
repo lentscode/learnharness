@@ -1,6 +1,6 @@
 import { antigravityInstallationResponse } from "@/src/server";
 
-/** Checks installation/version and discovers available account models via `agy acp`. */
+/** Installation/version only; never reads auth status or makes a model request. */
 export async function GET(request: Request) {
 	return antigravityInstallationResponse(request);
 }
